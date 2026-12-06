@@ -976,9 +976,14 @@ function changes() {
   for (const f of gains()) for (const n of featOf(f)?.choice?.fixed || []) picked.push({ spell: D.spells.find(s => s.name === n), why: L.picks[f.id].name });
   for (const a of plan.always) picked.push({ spell: a.spell, why: `always prepared (${a.why})` });
   const seen = new Set(), lines = placeSpells(picked.filter(p => p.spell && !seen.has(p.spell.name) && seen.add(p.spell.name)));
+  // Prepared marks (script.js character.prepared): when the sheet marks prepared spells, or for a new Wizard (spellbook
+  // and prepared spells differ), a new spell is marked prepared unless it only goes into the spellbook. Otherwise the
+  // line's mark is cleared, so a mark left on an empty line doesn't start marking.
+  const track = !!C.prepared?.marks || L.first && L.key === 'wizard';
   for (const { spell: s, why, line } of lines) {
     const label = s.name, note = `${s.level ? 'Level ' + s.level : 'Cantrip'} · ${why}`;
-    add('Spells', 80, line ? { id: 'sp:' + s.name, label, note, apply: () => S.writeSpell(line, s) }
+    const write = () => { S.writeSpell(line, s); if (s.level) S.setPrepared(line, track && why !== 'added to your spellbook'); };
+    add('Spells', 80, line ? { id: 'sp:' + s.name, label, note, apply: write }
       : { label, note: `${note}. No free spell line${S.spellLines().length ? ` for ${s.level ? 'level ' + s.level : 'cantrips'}` : ''} on the sheet: write it in yourself.` });
   }
   for (const k of ['swap0', 'swap1']) {
@@ -1062,10 +1067,15 @@ function apply() {
   // what the note shows afterwards is fixed now: the character is a level higher once the writes are done
   const ctx = { max0: numIn(S.get(S.field('hpMax'))) }, done = { rows, level: charLevel(), title: `${cls().name} ${classLevel()}`, steps: steps() };
   L.applying = true;
+  const key = L.key, isNew = L.isNew, rule = C.prepared?.by.find(b => b.key === key)?.change;
   S.transaction(`Level up (${done.title})`, () => { // one step for Undo
+    // Bards, Sorcerers and Warlocks may swap one prepared spell per level of that class: its count starts here (this level
+    // up's swap is the one); the other classes keep theirs
+    if (rule === 'level') S.prepBaseline('level up', [key], { refresh: false });
     for (const r of todo) {
       try { r.apply(ctx); r.done = true; } catch (err) { console.error('Level up: could not apply', r.label, err); r.failed = true; }
     }
+    if (isNew) S.prepBaseline('level up', [key], { keep: true }); // a class new to the sheet starts counting after its spells
   });
   L.applying = false;
   L.applied = done;

@@ -45,12 +45,13 @@ Marble. index.html, styles.css, README.md, CREDITS.md, LICENSE stay in the root.
 | styles.css | all styles; dark theme tokens `--bg --bar --ink --accent --gold --panel --card --line --muted --bone --marble`; native CSS nesting. Global element/class rules leak: `header` is styled globally (use divs inside panels), and the sheet's "+ Add text" notes are `.page .note` (the roller uses `.note` too). Our own scrollbars (user, 2026-10-29: the default looked out of place): global `::-webkit-scrollbar` rules (dark red thumb, gold edge, wider on hover, gold while dragged; a brown one inside `.page`), Firefox gets `scrollbar-color` via `@supports not selector(::-webkit-scrollbar)`. Never set `scrollbar-width`/`scrollbar-color` elsewhere (only `none`): in Chromium 121+ either one switches the custom ones off for that box. Pseudo-element rules can't be nested (`&` can't stand for one). Search boxes' × is restyled too. |
 | LICENSE | MIT, "Copyright (c) 2026 SannieBoi" (the user). Covers the project's own code and the Becoming Marble rules (the user's own creation); third-party parts keep their licences (CREDITS.md). |
 | CREDITS.md, licenses/ | attributions (SRD 5.2 / 5.2.1 statements, Fan Content Policy notice for the official sheet, Killing Marble doc, libraries) and the library licence texts. |
-| tests/ | `python tests/run.py [name]` — headless Edge tests (894 checks). See Testing. |
+| tests/ | `python tests/run.py [name]` — headless Edge tests (986 checks). See Testing. |
 
 ## Globals and events
 - `window.character` — live stats, rebuilt by `refreshCharacter()` on every edit: sheet fields by `FIELD_MAP` key, plus
   `classes [{key, name, level, sub (the subclass data the sheet names, or null)}], level, profBonus, mods{STR..}, feats, speciesData, lineage, backgroundData, spellcasting{ability,mod,attack,dc},
-  critRange, weapons[{name,bonus,damage,weapon,spell,magic,calc,fields}], spells[{spell,from}], skills, saves, initiativeMod,
+  critRange, weapons[{name,bonus,damage,weapon,spell,magic,calc,fields}], spells[{spell,from,unprepared}], prepared (see
+  "Prepared spells"), skills, saves, initiativeMod,
   beyond[{id ('feat:Name' | 'feature:<norm name>'), kind, name, why, field, at (index after the name), kept}]`. `feats` leaves out
   out-of-reach feats unless kept.
 - `window.calc` = `{ weaponAttack (also returns `how`: what its numbers are made of), spellRoll, parseDice, diceText, cantripTier, fmt, WEAPONS, slotsFor(classes), pactOf(classes),
@@ -62,7 +63,8 @@ Marble. index.html, styles.css, README.md, CREDITS.md, LICENSE stay in the root.
 - `window.sheet` (script.js, for levelup.js / rest.js / marble.js) = `{ map (the sheets.js entry or null), loaded, field(key) -> PDF field name, get(name),
   set(name, value) (writes + refreshCharacter; checkboxes take true/false), profBox(key) ('skill:X'/'save:AB' checkbox),
   multiline(name), spellLines() -> [{field, level (0 = cantrips, null = any), row (official sheet: level/time/range/notes/conc/ritual/material)}],
-  writeSpell(line, spell), spellNamed(text), transaction(label, fn) (one Undo step for every write + sheetState change in fn), undo(), redo(),
+  writeSpell(line, spell), setPrepared(line | spell name, on), prepBaseline(since, keys, { refresh, keep }) (swaps counted from now),
+  spellNamed(text), transaction(label, fn) (one Undo step for every write + sheetState change in fn), undo(), redo(),
   setMany([[field, value]...]) (writes all, then one refresh), weaponRows(), dmMark ('[DM allowed]') }`. `window.openPdf(file)` opens a PDF (resolves when loaded).
 - `window.levelUp.start({ key, target, picks, background })` (levelup.js; background = the maker's custom one, read via `bgData()`), `window.maker = { open, state }` (maker.js), `window.aboutCard` (dialog.js, see Files).
 - `window.sheetState` — saved INSIDE the PDF (Info dict key `DndSheetViewerState`, read via pdf.js `getMetadata().info.Custom`):
@@ -71,6 +73,8 @@ Marble. index.html, styles.css, README.md, CREDITS.md, LICENSE stay in the root.
   concentration, slotsUsed: {level: n} (all slot use, or the overflow past the official sheet's boxes), used: {resourceId: uses spent}
   (only on sheets without a uses box, or a feature that has no line there: see "Rests and resources"),
   hitDiceSpent: {die: n}, beyondIgnored: [beyond ids answered "Ignore"] }`. Empty maps are deleted, not left as {}.
+  prepBase: { classKey: { names, since, at } } (where each swap-one class counts its prepared spell swaps from).
+  (Prepared spells themselves are never kept here: their marks are on the sheet. See "Prepared spells".)
 - `window.resources` (rest.js) = `{ slots() -> [{level,total,used,left}], slotsLeft(l), slotTotal(l), useSlot(l), restoreSlot(l) (false when
   nothing to do), list() -> class features [{id,name,max,used,left,back,note}], setUsed(id, n), hitDice() -> {dice:[{die,total,spent,left}], spent, box},
   view(), slotStrip(), openRest('short'|'long'), actions(id) -> [button names], action(id, name) -> {name, time, text, cost, resource,
@@ -307,6 +311,72 @@ Marble. index.html, styles.css, README.md, CREDITS.md, LICENSE stay in the root.
   total). The question lists each change and the rules it reaches; "Apply" or "Apply and roll CON save" (only when a part
   spreads into an unmarbled neighbour after the hour; the normal verdict / "Apply?" flow follows). One transaction (Undo).
   One hour per click; rests don't move the marble (their window says so).
+
+## Prepared spells (script.js preparedSpells, roller.js prepBar/prepView) — decisions
+- User (2026-12-06): "in the spells tab ... a section to choose which spells are prepared (ex. for wizards or whoever uses
+  this feature)". Built as a "Prepared N of M" bar under the slot strip (`.prepbar`, Choose / Change) that opens a section
+  (`state.prep`, `.prepcard`): the levelled spells on the spell lines (first line per spell; name-only spells too) by
+  level, a click toggles one (one Undo step each), always-prepared ones as dashed rows ("always · why", not counted),
+  "Wizard 5: 9 prepared spells · change ..." per class (`PREP_CHANGE`: any / one after a Long Rest, one per level), over
+  the limit = a red count + warning, never a block. Cantrips aren't in it.
+- Where the mark goes (user, 2026-12-06: "dont hide things, all should be on the sheet so the user can use it outside
+  the app as well"): the classic sheet's PREPARED circle left of each spell line (one checkbox per levelled line, 92 on
+  page 3, 2.4 pt left; found like a skill's proficiency box, `profBoxOf`), the official 2024 sheet's Notes box of the row
+  (`row.notes`: "Prepared" at its start, "Prepared, <your note>"; read with `PREP_RE`, so "prepared" / "Prep." /
+  "Always prepared" typed counts, "Preparation" doesn't), else " (prepared)" after the spell's name (`PREP_TAIL`;
+  spellNamed ignores brackets; writeSpellLine keeps it on a swap). Never sheetState. The official sheet has no prepared
+  column (its table is "Cantrips & Prepared Spells").
+- Always prepared spells get their mark too (same request): setPrepared, after its own write, marks every unmarked
+  always line while tracking is on ("Always prepared" in a Notes box, "(always prepared)" after a name), in the same
+  Undo step. `marks` only counts lines that aren't always prepared, so those marks alone don't start tracking.
+- Cantrips on the official sheet (user, same day: "note which spells are cantrips on the right on the 2024 sheet
+  despite having level 0. would be nice to fill out the space"): "Cantrip" at the start of the row's Notes box
+  (`CANTRIP_RE`, "Cantrip, <your note>"), the Level box keeps 0. `cantripNote(row, spell)` from writeSpellLine (level up,
+  autocomplete), and `syncCantrips()` on a typed name (the pages' 'change' listener: joins that box's Undo step) and
+  while opening a sheet (before the first refresh: no Undo step, no unsaved dot; the download then has it). A levelled
+  spell takes the word out, an erased name too when the box says nothing else; a name the app doesn't know is left alone.
+- Tracking is on only while some line is marked (`prepared.marks`): with no marks every spell counts as prepared (old
+  sheets don't change). While on, unmarked non-always line spells get `unprepared`: the Spell list moves them into a
+  "Not prepared (N)" fold (`.unprepfold`, dimmed rows), their card says so with "Prepare it", attack cards don't offer
+  them as riders (smites), and casting one asks Cancel / "Prepare it, then cast" / "Cast anyway" (a Wizard's Ritual:
+  the question mentions casting it from the spellbook).
+- Always prepared (`alwaysPrepared`): spells the feature boxes name (reachedText; data texts name a spell only when the
+  feature gives it; AMBIGUOUS names such as Sleep / Command / Bane only as an item of a list, `ambRes`: after `:` `;` `,`
+  and before `,` `;` `(` or the line end, as the level up writes "Magic Initiate: Fire Bolt, Light; Sleep (Background)"),
+  class / subclass features' `grants.alwaysPrepared`, subclass `spells` by class level (not Land), feats' `choice.fixed`,
+  species spells and lineage traits by character level.
+- Swap one (user, same day: "for the 'swap only one' rule, note it if the user tries to swap more in red"): `prepSwaps`
+  counts, per class with a swap-one rule (`SWAP_ONE`: `long1` Paladin / Ranger, `level` Bard / Sorcerer / Warlock),
+  swaps since that class's baseline = the fewer of the spells marked since and the ones unmarked or gone since (marking
+  more up to the limit isn't a swap); spells on the list of a class that may change any (`long`) are left out. Each
+  marked / unmarked spell belongs to one class: the one whose list has it (any of them when none does: Magical Secrets,
+  an expanded list); a spell on several lists goes where it completes a swap, else to the class with the fewest (spells
+  only one class could have swapped are placed first). Baselines (user, same day: "do those two": save the count, and a
+  level up of one class must not restart another's) = `sheetState.prepBase` = { classKey: { names (marked, not always),
+  since, at ('YYYY-MM-DD') } }, saved in the PDF; a class gets none while nothing is marked. Set by `prepBaseline(since,
+  keys, { refresh, keep })`: opening the sheet ('opened', `keep`: only classes the PDF has none for; before the saved
+  stamp: no unsaved dot), a Long Rest's Apply (inside its transaction, `long1` classes), a level up's Apply (inside its
+  transaction: the levelled class if `level`, before its writes, so its own swap is the one; a class new to the sheet
+  after them), and the note's "Count from now" ('now', its own Undo step: rested / levelled outside the app, or the DM
+  allows it). So Undo takes a count back with the rest / level up. More than one = `.fxnote.red.swapnote` in the
+  section ("2 spells swapped since your last Long Rest. Paladin 5 may swap only one after a Long Rest ..."; with two
+  such classes "2 Sorcerer spells swapped since your last Sorcerer level up"; a count from another day adds its date)
+  and "2 swaps, 1 allowed" in red on the bar; never a block.
+- Max = the class tables' Prepared Spells summed over classes (third casters: the subclass's `prepared`).
+- It runs on every refresh: the spell lines are worked out once per sheet (`prepLines`, cleared in load()), the
+  always-prepared scan only when its inputs change (`alwaysMemo`), and nothing when no levelled spell is on a line. Without
+  that a refresh took ~0.7 ms longer (measured: 1500 refreshes in headless Edge, wall clock), and feats / marble tests
+  failed now and then in full runs.
+- Level up: new levelled spells are marked prepared when the sheet already marks (or a new Wizard's level 1), except
+  spells that only go into a Wizard's spellbook; otherwise the line's mark is cleared (a stale circle on an empty line
+  must not start tracking). Swaps keep the line's mark.
+- After a Long Rest is applied (user, same day: "prompt the user to change prepared spells when making a long rest from
+  the long rest tab"): classes with a `long` / `long1` rule and levelled spells on the lines get a window.ask "Change
+  your prepared spells?" (per class: change any / from your spellbook / swap one), "Not now" or "Choose prepared spells"
+  -> `roller.openPrepared()` (opens the panel, Spell tab, the section). The Short Rest window keeps a Memorize Spell
+  note (Wizard 5+).
+- spells.js: the SRD marks Rituals only in `time` ("Action or Ritual"); a loop now sets `ritual: true` from it (the R
+  badges never showed, and Ritual Caster's ritual-only pick list was empty).
 
 ## Roller: What to roll (roller.js) — decisions
 - User (2026-11-11): a "What do I need to roll?" toggle at the top of the right menu; the roll buttons then show only what
@@ -638,7 +708,20 @@ Marble. index.html, styles.css, README.md, CREDITS.md, LICENSE stay in the root.
 
 ## Testing
 - The Bash tool's sandbox stops headless Edge (empty output): run the tests from the PowerShell tool.
-- `python tests/run.py` (or `run.py marble|roller|derived|levelup|official|sweep|subsweep|subclasses|species|speciessweep|heal|feats|concentration|rest|maker|beyond|ui|turn|actions|uses|guide|why|panel`).
+- `python tests/run.py` (or `run.py marble|roller|derived|levelup|official|sweep|subsweep|subclasses|species|speciessweep|heal|feats|concentration|rest|maker|beyond|ui|turn|actions|uses|guide|why|panel|prepared`).
+  prepared.test.js: a Wizard 3 on the real classic sheet (the bar, the section, ticks in the Prepared circles, Bless always
+  prepared from Magic Initiate's line, Undo / Redo, the "Not prepared" fold, casting an unprepared spell: Cancel /
+  "Prepare it, then cast" / a Ritual's "Cast anyway", 7 of 6, Bless's circle ticked with the first mark (one Undo), the
+  question after a Long Rest (Choose opens the section, Not now, none after a Short Rest), the download), its level up
+  to 4 (new prepared spell marked, spellbook ones not, a stale circle cleared; Undo), a new Wizard 1 (the 4 prepared
+  marked), a Cleric 1 on the real official sheet ("Prepared" / "Always prepared" (Magic Initiate's "; Sleep") in the
+  Notes boxes, a note kept, typed "prepared", "Preparation"; "Cantrip" written, typed, taken out, erased, an unknown
+  name, Undo / Redo, a sheet opened with cantrips), a Paladin 5 (swaps after a Long Rest, the red note and bar, Undo;
+  the count back from the downloaded PDF, "Count from now" + Undo / Redo), a Sorcerer 5 ("since you opened the sheet",
+  no unsaved dot; a count from another day kept with its date), a Sorcerer 5 / Bard 1 (each class its own count, Bard 2
+  by level up keeps the Sorcerer's, Thunderwave on both lists, Undo of the level up), and a pdf-lib sheet without boxes
+  ("Bless (prepared)", kept on a swap). Its `typeIn()` sends input, change and focusout (one Undo step per box, as a
+  real browser). It needs `// budget: 150000` (run.py: more virtual time than the default 60 s; four downloads).
   why.test.js: the log's "?": a Barbarian 5 (no "?" on Rage, Greataxe numbers matching the sheet + Rage Damage, open /
   close, Advantage from the log, a Handaxe +9 vs the rules' +7, a Longsword +1 worked out, Raging + Poisoned cancelling,
   Athletics / Stealth Expertise / Perception "something else", a worked-out STR save, What to roll, Fireball's DC and a
@@ -749,8 +832,11 @@ Marble. index.html, styles.css, README.md, CREDITS.md, LICENSE stay in the root.
 
 ## Open items
 - Level up, not done yet: Magic Initiate's spellcasting ability isn't asked; swapping an invocation / Magic Initiate spell
-  on level-up isn't offered; the classic sheet's "prepared" circles next to spell lines aren't ticked; Wizard spellbook vs
-  prepared isn't told apart on the sheet.
+  on level-up isn't offered.
+- Prepared spells, not done: preparing a spell that isn't on the sheet (a Cleric's whole list) means writing it on a line
+  first; the limit is one sum for all classes (not per class's own list); a class typed into the Class box isn't
+  counted until the sheet is opened again (or a rest / level up in the app); a Cleric's / Druid's / Wizard's "change
+  any" happens at any time without a note (only after a Long Rest by the rules).
 - PHB-only spells (Toll the Dead text/rolls) are still outside the data (subclasses write their names only).
 - Subclasses, not done: companions (Beast Master, Steel Defender, Eldritch Cannon, Vestige, Reanimated Companion) are
   text only (no attack cards); Circle of the Moon's CR limit/AC/Temp HP aren't applied to Wild Shape; mutagens and

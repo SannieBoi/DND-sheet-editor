@@ -2703,6 +2703,20 @@ body.log-dragging {
     }
 }
 
+.fxnote.red { /* over a rule (more prepared spells or swaps than allowed): a warning, never a block */
+    border-left-color: #e07a6e;
+    background: rgba(224, 122, 110, .1);
+
+    & b {
+        color: #e07a6e;
+    }
+}
+
+#roller .swapnote .linkbtn { /* "Count from now" (the id: #roller button sets color: inherit) */
+    color: var(--gold);
+    white-space: nowrap;
+}
+
 .fxnote.conc {
     border-left-color: var(--gold);
     background: rgba(255, 216, 107, .07);
@@ -4422,6 +4436,183 @@ body.log-dragging {
     & .pip {
         width: 12px;
         height: 12px;
+    }
+}
+
+/* prepared spells: the bar under the slots strip, the fold of spells not prepared, the section to choose them */
+.prepbar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 6px 0 2px;
+    padding: 5px 6px 5px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--card);
+
+    & .pb-t {
+        display: flex;
+        flex: 1;
+        align-items: baseline;
+        gap: 8px;
+        min-width: 0;
+
+        & b {
+            font-size: 10.5px;
+            letter-spacing: .12em;
+            text-transform: uppercase;
+            color: var(--gold);
+        }
+
+        & small {
+            font-size: 12px;
+            color: var(--muted);
+        }
+    }
+
+    & .pb-n {
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+    }
+
+    &.over .pb-n,
+    & .pb-t small.pb-warn {
+        color: #e07a6e;
+    }
+
+    & .pb-go {
+        padding: 3px 12px;
+        border: 1px solid var(--gold);
+        border-radius: 999px;
+        background: #5a2420;
+
+        &:hover {
+            background: #6e2b25;
+            box-shadow: 0 0 0 1px rgba(255, 216, 107, .35);
+        }
+    }
+}
+
+#roller .prepbar .pb-go { /* the id: #roller button sets font and color */
+    font-size: 12px;
+    color: #fff;
+}
+
+.item.unprep {
+    opacity: .6;
+
+    &:hover {
+        opacity: .9;
+    }
+}
+
+.unprepfold {
+    margin-top: 14px;
+
+    & > summary {
+        margin-bottom: 6px;
+        font-size: 11px;
+        letter-spacing: .12em;
+        text-transform: uppercase;
+        color: var(--muted);
+        cursor: pointer;
+
+        &:hover {
+            color: var(--ink);
+        }
+    }
+}
+
+.prepcard {
+    & h3 {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+    }
+
+    & .pc-n {
+        font-size: 15px;
+        font-weight: 600;
+        font-variant-numeric: tabular-nums;
+        color: var(--gold);
+
+        &.over {
+            color: #e07a6e;
+        }
+    }
+
+    & .sub {
+        margin-bottom: 4px;
+
+        & b {
+            color: var(--ink);
+            font-weight: 600;
+        }
+    }
+}
+
+.preplist {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.prep {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--card);
+    text-align: left;
+
+    & .pmark {
+        flex: none;
+        width: 15px;
+        height: 15px;
+        border: 1.5px solid #8a7a6b;
+        border-radius: 50%;
+    }
+
+    & .iname {
+        flex: 1;
+        font-weight: 600;
+    }
+
+    & small {
+        font-size: 11px;
+        color: var(--muted);
+        text-align: right;
+    }
+
+    &:is(button):hover {
+        border-color: #8a7a6b;
+        background: #342d27;
+    }
+
+    &.on {
+        border-color: rgba(255, 216, 107, .45);
+
+        & .pmark {
+            border-color: var(--gold);
+            background: radial-gradient(circle at 35% 30%, #ffe9a8, #d8a63a 55%, #8a5f14);
+            box-shadow: 0 0 6px rgba(255, 216, 107, .45);
+        }
+
+        & small {
+            color: var(--gold);
+        }
+    }
+
+    &.always {
+        border-style: dashed;
+
+        & .pmark {
+            border-color: var(--gold);
+            background: rgba(255, 216, 107, .35);
+        }
     }
 }
 

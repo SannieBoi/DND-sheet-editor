@@ -131,6 +131,8 @@ const castBtn = () => [...pick().querySelectorAll('button.go')][0];
   ok(/level 2 → level 1/.test(row('Exhaustion')?.textContent || ''), 'Long Rest: Exhaustion 2 → 1');
   ok(row('End concentration on Fly')?.querySelector('input').checked, 'Long Rest: ending concentration on Fly (10 minutes) is ticked');
   btnIn(RW(), 'Apply Long Rest').click(); await wait(20);
+  ok(/Change your prepared spells\?/.test(dialog()?.textContent || ''), 'a Wizard with spells on the sheet is asked about prepared spells');
+  await answer('Not now');
   ok(val('HPCurrent') === '27' && left(1) === 4 && left(3) === 2 && R().hitDice().spent === 0 && !window.sheetState.used, 'applied: full HP, all slots, all Hit Point Dice, Arcane Recovery');
   ok(window.sheetState.effects[0].level === 1 && !window.effects.concentration(), 'Exhaustion 1, concentration ended');
   btnIn(RW(), 'Close').click();

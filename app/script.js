@@ -453,16 +453,201 @@ function reachedText(text) {
   }).join('\n');
 }
 
+// Spells named in a text (already cut by reachedText); a name inside a longer one is that one ("Mass Cure Wounds" is not
+// Cure Wounds). res: [[spell, regex]], SPELL_RES or the name-only spells' ONLY_RES.
+function spellsIn(text, res = SPELL_RES) {
+  const hits = res.flatMap(([s, re]) => [...text.matchAll(re)].map(m => [m.index, m.index + m[0].length, s]));
+  return hits.filter(([a, b]) => !hits.some(([a2, b2]) => a2 <= a && b2 >= b && b2 - a2 > b - a)).map(x => x[2]);
+}
+
 function findSpells(allText) {
   const found = new Map(), add = (spell, from) => { if (spell && !found.has(spell.name)) found.set(spell.name, { spell, from }); };
   for (const v of Object.values(fields)) if (typeof v === 'string' && v.length < 40) add(spellNamed(v), 'sheet');
-  // a name inside a longer one is that one ("Mass Cure Wounds" is not Cure Wounds)
-  const text = reachedText(allText), hits = SPELL_RES.flatMap(([s, re]) => [...text.matchAll(re)].map(m => [m.index, m.index + m[0].length, s]));
-  for (const [a, b, s] of hits) if (!hits.some(([a2, b2]) => a2 <= a && b2 >= b && b2 - a2 > b - a)) add(s, 'sheet');
+  for (const s of spellsIn(reachedText(allText))) add(s, 'sheet');
   const lineage = character.lineage, sp = character.speciesData;
   for (const t of lineage?.traits || []) if (t.lvl <= (character.level || 1)) add(spellNamed(t.name), sp.name);
   for (const [lvl, names] of Object.entries(sp?.spells || {})) if (+lvl <= (character.level || 1)) for (const n of names) add(spellNamed(n), sp.name);
   return [...found.values()].sort((a, b) => a.spell.level - b.spell.level || a.spell.name.localeCompare(b.spell.name));
+}
+
+// ---- Prepared spells ---------------------------------------------------------------------------------------------
+// Which levelled spells on the spell lines are prepared. The mark is always on the sheet, so the PDF says it outside the
+// app too: the classic sheet's "Prepared" circle just left of a spell line (a checkbox), the official 2024 sheet's Notes
+// box of the row ("Prepared" at its start), else " (prepared)" after the spell's name. No mark on any line that isn't
+// always prepared = not tracked: every spell counts as prepared. Once one is marked, the always prepared ones get their
+// mark too ("Always prepared"). Always prepared (never counted against the limit): spells the feature boxes name (the
+// level up writes domain spells, Magic Initiate, Paladin's Smite ... there; data texts name a spell only when the
+// feature gives it), the ones a class, subclass or feat gives by the rules data, and the species' spells.
+// character.prepared = { lines: [{ name, level, spell (null for a name-only one), conc, ritual, line, where ('check' |
+// 'notes' | 'text'), on (marked), always (why, or null) }], marks (a line that isn't always prepared is marked), count
+// (marked, not always), max (null: no class read), by: [{ key, level, name ('Wizard 5'), n, change (PREP_CHANGE) }],
+// swaps: [{ key, who ('Paladin 5'), type ('long1' | 'level'), n (spells swapped), allowed (1), since ('opened' | 'Long Rest' |
+// 'level up' | 'now' | null: not counted yet), at ('2026-12-07'), earlier (at isn't today) }]: one per swap-one class }
+const PREP_RE = /^\s*(?:always\s+)?prep(?:ared|\.)?(?![a-z])[\s,;:.·-]*/i;
+const PREP_TAIL = /\s*\((?:always\s+)?prep(?:ared|\.)?\)\s*$/i;
+// The official sheet's Notes box of a cantrip's row says "Cantrip" (its Level box says 0)
+const CANTRIP_RE = /^\s*cantrip(?![a-z])[\s,;:.·-]*/i;
+// How a class changes its prepared spells (2024): any after a Long Rest, one after a Long Rest, one per class level
+const PREP_CHANGE = { cleric: 'long', druid: 'long', wizard: 'long', artificer: 'long', paladin: 'long1', ranger: 'long1',
+  bard: 'level', sorcerer: 'level', warlock: 'level' };
+const SWAP_ONE = new Set(['long1', 'level']);
+let ONLY_RES = null, ONLY_BY_NORM = null; // name-only spells (spells.js spellListOnly: Toll the Dead, smites ...)
+const onlyRes = () => ONLY_RES ||= (D.spellListOnly || []).filter(s => !AMBIGUOUS.has(s.name)).map(s => [s, new RegExp('\\b' + escapeRe(s.name) + '\\b', 'g')]);
+const onlyNamed = text => (ONLY_BY_NORM ||= new Map((D.spellListOnly || []).map(s => [norm(s.name), s]))).get(norm(String(text ?? '').replace(/\(.*?\)/g, ''))) || null;
+// Spells named like everyday words (Sleep, Command, Bane: AMBIGUOUS) count when they are an item of a feature's list, as
+// the level up writes a feat's spells: "Magic Initiate: Fire Bolt, Light; Sleep (Background): ..."
+let AMB_RES = null;
+const ambRes = () => AMB_RES ||= D.spells.filter(s => AMBIGUOUS.has(s.name))
+  .map(s => [s, new RegExp('[:;,][^\\S\\n]*' + escapeRe(s.name) + '(?=[^\\S\\n]*(?:[,;(]|$))', 'm')]);
+const lineSpell = line => { const t = String(currentValue(line.field) ?? '').trim(); return t ? spellNamed(t) || onlyNamed(t) : null; };
+// This runs on every refresh, so the spell lines are worked out once per sheet (load() clears them) and the always
+// prepared spells only again when what they come from changes
+let prepLines = null, alwaysMemo = { key: null, map: null };
+const today = () => { const d = new Date(); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map(v => String(v).padStart(2, '0')).join('-'); };
+
+function prepBoxOf(line) {
+  if (line.row) return line.row.notes && els[line.row.notes] ? { notes: line.row.notes } : null;
+  const b = meta[line.field] && profBoxOf(line.field); // the checkbox just left of the line, as a skill's proficiency box
+  return b ? { check: b } : null;
+}
+function isMarked(line) {
+  const b = prepBoxOf(line);
+  if (b?.check) return !!currentValue(b.check);
+  return b?.notes ? PREP_RE.test(fieldText(b.notes)) : PREP_TAIL.test(fieldText(line.field));
+}
+function writeMark(line, on, always) {
+  const b = prepBoxOf(line);
+  if (b?.check) { if (!!currentValue(b.check) !== !!on) writeField(b.check, !!on); return; }
+  const f = b?.notes || line.field, now = fieldText(f), word = always ? 'Always prepared' : 'Prepared';
+  let to;
+  if (b?.notes) { const rest = now.replace(PREP_RE, ''); to = on ? word + (rest.trim() ? ', ' + rest : '') : rest; }
+  else to = now.replace(PREP_TAIL, '') + (on ? ` (${word.toLowerCase()})` : '');
+  if (to !== now) writeField(f, to);
+}
+
+// "Cantrip" in an official row's Notes box when the row holds a cantrip (taken out again for a levelled spell, and
+// when the name is erased and the box says nothing else). s = the row's spell, null = empty name.
+function cantripNote(row, s) {
+  if (!row?.notes || !els[row.notes]) return;
+  const now = fieldText(row.notes), rest = now.replace(CANTRIP_RE, '');
+  let to = now;
+  if (!s) { if (!rest.trim()) to = ''; }
+  else if (s.level === 0) { const own = rest.replace(PREP_RE, ''); to = 'Cantrip' + (own.trim() ? ', ' + own : ''); }
+  else to = rest;
+  if (to !== now) writeField(row.notes, to);
+}
+// Every row of the official sheet: a name typed by hand, and a sheet opened in the app (before its first refresh, so it
+// is no Undo step and no unsaved change)
+function syncCantrips() {
+  if (!sheetMap) return;
+  for (const line of prepLines ||= spellLines()) {
+    const t = String(currentValue(line.field) ?? '').trim(), s = t ? spellNamed(t) || onlyNamed(t) : null;
+    if (!t || s) cantripNote(line.row, s); // a name the app doesn't know is left alone
+  }
+}
+
+// Spells that are always prepared -> Map(name -> why)
+function alwaysPrepared() {
+  const c = character, out = new Map(), lvl = c.level || 1;
+  const add = (name, why) => { const s = name && (spellNamed(name) || onlyNamed(name)); if (s && !out.has(s.name)) out.set(s.name, why); };
+  const text = reachedText(FEATURE_BOXES.map(k => fieldOf[k] && fields[fieldOf[k]]).filter(v => typeof v === 'string').join('\n'));
+  const key = JSON.stringify([text, c.classes.map(x => [x.key, x.level, x.sub?.name]), c.feats, c.speciesData?.name, c.lineage?.name, lvl]);
+  if (alwaysMemo.key === key) return alwaysMemo.map;
+  alwaysMemo = { key, map: out };
+  for (const s of [...spellsIn(text), ...spellsIn(text, onlyRes())]) add(s.name, 'named in your features');
+  for (const [s, re] of ambRes()) if (re.test(text)) add(s.name, 'named in your features');
+  for (const x of c.classes) {
+    const cd = D.classes[x.key], sub = x.sub;
+    for (const f of [...cd.features, ...sub?.features || []]) if (f.lvl <= x.level) for (const n of f.grants?.alwaysPrepared || []) add(n, f.name);
+    if (sub?.spells && !sub.spells.arid) for (const [l, names] of Object.entries(sub.spells)) if (+l <= x.level) for (const n of names) add(n, sub.name);
+  }
+  for (const n of c.feats) for (const s of D.feats.find(f => f.name === n)?.choice?.fixed || []) add(s, n);
+  const sp = c.speciesData;
+  for (const [l, names] of Object.entries(sp?.spells || {})) if (+l <= lvl) for (const n of names) add(n, sp.name);
+  for (const t of c.lineage?.traits || []) if (t.lvl <= lvl) add(t.name, c.lineage.name.split(': ').pop());
+  return out;
+}
+
+// How many spells a class level prepares: its table's Prepared Spells, or its subclass's (third casters)
+function preparedMax(x) {
+  const lv = Math.min(20, x.level), cd = D.classes[x.key], own = cd.spellcasting && cd.levels[lv - 1]?.spells;
+  return own ? own.prepared || 0 : x.sub?.spellcasting?.prepared?.[lv - 1] || 0;
+}
+
+function preparedSpells() {
+  const c = character, found = [], seen = new Set();
+  for (const line of prepLines ||= spellLines()) {
+    const s = lineSpell(line);
+    if (s?.level && !seen.has(s.name)) { seen.add(s.name); found.push([line, s]); }
+  }
+  const always = found.length ? alwaysPrepared() : new Map();
+  const lines = found.map(([line, s]) => {
+    const box = prepBoxOf(line);
+    return { name: s.name, level: s.level, spell: spellNamed(s.name) === s ? s : null, conc: !!s.conc, ritual: !!s.ritual, line,
+      where: box?.check ? 'check' : box?.notes ? 'notes' : 'text', on: isMarked(line), always: always.get(s.name) || null };
+  });
+  const by = c.classes.map(x => ({ key: x.key, level: x.level, name: `${D.classes[x.key].name} ${x.level}`, n: preparedMax(x), change: PREP_CHANGE[x.key] || null }))
+    .filter(x => x.n > 0);
+  return { lines, marks: lines.some(l => l.on && !l.always), count: lines.filter(l => l.on && !l.always).length,
+    max: by.length ? by.reduce((t, x) => t + x.n, 0) : null, by, swaps: prepSwaps(lines, by) };
+}
+
+// Classes that may swap only one prepared spell (Paladin, Ranger after a Long Rest; Bard, Sorcerer, Warlock per level of
+// that class), each counted from its own baseline (sheetState.prepBase: saved in the PDF). Swaps = the fewer of the spells
+// marked since and the ones unmarked (or gone) since. Each such spell is one class's: the class whose list has it (any of
+// them when none does: Magical Secrets, an expanded list); a spell several could have swapped goes where it completes a
+// swap, to the class with the fewest so far. A spell on the list of a class that may change any (a Paladin / Wizard's
+// Shield) is left out.
+function prepSwaps(lines, by) {
+  const rule = by.filter(x => SWAP_ONE.has(x.change));
+  if (!rule.length) return [];
+  const bases = sheetState.prepBase || {}, day = today(), any = by.filter(x => x.change === 'long').map(x => D.classes[x.key].name);
+  const lists = name => (spellNamed(name) || onlyNamed(name))?.classes || [];
+  const cs = rule.map(x => ({ x, base: bases[x.key], names: new Set(bases[x.key]?.names || []), a: 0, g: 0 })), counted = cs.filter(c => c.base);
+  const n = c => Math.min(c.a, c.g), load = c => Math.max(c.a, c.g);
+  const whose = (name, has) => {
+    if (lists(name).some(k => any.includes(k))) return [];
+    const w = counted.filter(has), own = w.filter(c => lists(name).includes(D.classes[c.x.key].name));
+    return own.length ? own : w;
+  };
+  const on = lines.filter(l => l.on && !l.always).map(l => l.name), still = new Set(lines.filter(l => l.on || l.always).map(l => l.name));
+  const gone = [...new Set(counted.flatMap(c => c.base.names))].filter(nm => !still.has(nm));
+  const todo = [...on.map(nm => ['a', whose(nm, c => !c.names.has(nm))]), ...gone.map(nm => ['g', whose(nm, c => c.names.has(nm))])]
+    .filter(t => t[1].length).sort((p, q) => (p[1].length > 1) - (q[1].length > 1)); // the ones only one class could have swapped first
+  for (const [k, w] of todo) {
+    const o = k === 'a' ? 'g' : 'a', pairs = w.filter(c => c[k] < c[o]);
+    (pairs.length ? pairs : w).reduce((p, q) => n(q) < n(p) || n(q) === n(p) && load(q) < load(p) ? q : p)[k]++;
+  }
+  return cs.map(c => ({ key: c.x.key, who: c.x.name, type: c.x.change, n: n(c), allowed: 1, since: c.base?.since || null,
+    at: c.base?.at || null, earlier: !!c.base?.at && c.base.at !== day }));
+}
+// Count a swap-one class's swaps from now. since: 'opened' | 'Long Rest' | 'level up' | 'now' (the section's "Count from
+// now"); keys: class keys, a rule ('long1' | 'level'), or none = every such class; keep: only where nothing is counted yet.
+// Kept in sheetState.prepBase, so it is saved in the PDF and one Undo step with the rest / level up / click that set it.
+// A class gets none while no spell is marked (nothing to swap yet).
+function prepBaseline(since, keys, { refresh = true, keep = false } = {}) {
+  const P = preparedSpells(), names = P.lines.filter(l => l.on && !l.always).map(l => l.name), base = { ...sheetState.prepBase };
+  for (const b of P.by) {
+    if (!SWAP_ONE.has(b.change) || keys && (typeof keys === 'string' ? b.change !== keys : !keys.includes(b.key)) || keep && base[b.key]) continue;
+    if (names.length) base[b.key] = { names, since, at: today() }; else delete base[b.key];
+  }
+  if (Object.keys(base).length) sheetState.prepBase = base; else delete sheetState.prepBase;
+  if (refresh) refreshCharacter();
+  else if (character.prepared) character.prepared.swaps = prepSwaps(P.lines, P.by); // up to date without a refresh
+}
+
+// Mark the spell on a line (or the first line holding that spell's name) as prepared or not: one Undo step
+function setPrepared(target, on) {
+  const line = typeof target === 'string' ? (prepLines ||= spellLines()).find(l => lineSpell(l)?.name === target) : target, s = line && lineSpell(line);
+  if (!s) return false;
+  transaction('Prepared spells', () => {
+    writeMark(line, on, !!on && alwaysPrepared().has(s.name));
+    // Once spells are marked, so are the always prepared ones: the sheet says it outside the app too
+    const P = preparedSpells();
+    if (P.marks) for (const l of P.lines) if (l.always && !l.on && l.line.field !== line.field) writeMark(l.line, true, true);
+  });
+  refreshCharacter();
+  return true;
 }
 
 // Adds the parts of the character that need the rules data: classes, level, feats, species, weapons, spellcasting.
@@ -494,6 +679,11 @@ function readGameData() {
       calc: weapon ? weaponAttack(weapon, magic) : spell ? spellRoll(spell) : null, fields: r };
   }).filter(Boolean);
   c.spells = findSpells(allText);
+  c.prepared = preparedSpells();
+  if (c.prepared.marks) { // a spell on a line that isn't marked (and isn't always prepared) can't be cast without asking
+    const off = new Set(c.prepared.lines.filter(l => !l.on && !l.always).map(l => l.name));
+    for (const x of c.spells) if (off.has(x.spell.name)) x.unprepared = true;
+  }
   const bgSkills = c.backgroundData?.proficiencies ?? [];
   c.skills = D.rules.skills.map(s => {
     const v = c['skill:' + s.name], sheet = typeof v === 'number';
@@ -695,8 +885,9 @@ function spellLines() {
 
 // Write a spell on a spell line; on the official sheet also its level, casting time, range and C / R / M boxes
 function writeSpellLine(line, s) {
-  writeField(line.field, s.name);
-  const r = line.row;
+  const r = line.row, tail = !r && s.level && !prepBoxOf(line) && PREP_TAIL.test(fieldText(line.field)); // a swap keeps the mark
+  writeField(line.field, s.name + (tail ? ' (prepared)' : ''));
+  cantripNote(r, s);
   if (r) { // a name-only spell (spells.js spellListOnly) has no time, range or components: those boxes are left alone
     for (const [f, v] of [[r.level, String(s.level)], [r.time, s.time?.split(/,| or /)[0]], [r.range, s.range?.replace(/ feet\b/, ' ft')],
       [r.conc, !!s.conc], [r.ritual, !!s.ritual || /Ritual/.test(s.time || '')], [r.material, s.components ? /\bM\b/.test(s.components) : !!s.material]]) {
@@ -828,7 +1019,7 @@ const fieldText = name => { const v = currentValue(name); return Array.isArray(v
 const changedStep = s => s.state || [...s.changes.values()].some(c => c.before !== c.after);
 const stateJSON = () => JSON.stringify({ ...sheetState, extraPages: undefined }); // extraPages only matters to the download
 const STATE_LABELS = { marble: 'Killing Marble', mode: 'Sheet mode', effects: 'Effects', spellsOn: 'Spells on you', concentration: 'Concentration',
-  used: 'Feature uses', slotsUsed: 'Spell slots', hitDiceSpent: 'Hit Point Dice', beyondIgnored: 'Beyond the rules' };
+  used: 'Feature uses', slotsUsed: 'Spell slots', hitDiceSpent: 'Hit Point Dice', beyondIgnored: 'Beyond the rules', prepBase: 'Prepared spell swaps' };
 
 function newStep(s) {
   history.undo.push(s);
@@ -962,7 +1153,7 @@ async function load(file) {
   fileName = file.name.replace(/\.pdf$/i, '');
   bytes = new Uint8Array(await file.arrayBuffer());
   edits = {}; notes = []; setAddMode(false);
-  $('pages').innerHTML = ''; raw = {}; els = {}; meta = {}; profBoxes = {}; snap = null; weaponRows = []; closeSuggest();
+  $('pages').innerHTML = ''; raw = {}; els = {}; meta = {}; profBoxes = {}; prepLines = null; snap = null; weaponRows = []; closeSuggest();
   history.undo = []; history.redo = []; step = null;
   say('Loading…');
   try {
@@ -982,7 +1173,9 @@ async function load(file) {
       weaponRows = sheetMap.weapons.filter(r => r[0] in raw).map(([name, bonus, damage]) => ({ name, bonus, damage }));
     } else weaponRows = findWeaponRows();
     attachSuggesters();
+    syncCantrips();
     const stats = refreshCharacter();
+    prepBaseline('opened', null, { refresh: false, keep: true }); // swap-one classes the PDF has no count for start one
     console.log('PDF field names:', Object.keys(raw));
     console.log('Weapon lines (name / attack bonus / damage fields):', weaponRows);
     console.table(character);
@@ -1125,7 +1318,7 @@ async function download() {
 }
 
 $('pages').addEventListener('input', () => { if (!writing) refreshCharacter(); });
-$('pages').addEventListener('change', () => { if (!writing) refreshCharacter(); });
+$('pages').addEventListener('change', () => { if (!writing) { syncCantrips(); refreshCharacter(); } });
 // leaving a box ends its undo step (typing in it again later is a new step)
 $('pages').addEventListener('focusout', e => { if (step && !step.tx && step.field === e.target.dataset?.field) closeStep(); });
 addEventListener('resize', closeSuggest);
@@ -1161,6 +1354,8 @@ window.sheet = {
   multiline: name => !!meta[name]?.multi,
   spellLines,
   writeSpell(line, s) { writeSpellLine(line, s); refreshCharacter(); },
+  setPrepared, // (line or spell name, true / false): marks it prepared on the sheet (character.prepared reads it back)
+  prepBaseline, // (since, keys, { refresh, keep }): count prepared spell swaps from now (sheetState.prepBase, character.prepared.swaps)
   spellNamed,
   dmMark: DM_MARK // follows a thing kept beyond the rules (beyond.js)
 };

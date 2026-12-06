@@ -795,6 +795,7 @@ function changes() {
     }
     if (hp != null && hp < 1) add('Good to know', { label: 'At 0 HP', note: 'You need at least 1 Hit Point to start a Long Rest (your DM may still allow it).' });
   } else {
+    if (classLevel('wizard') >= 5 && C.prepared?.lines.length) add('Good to know', { label: 'Memorize Spell', note: 'You can swap one prepared spell for another from your spellbook: the roller\'s Spell tab (Prepared).' });
     const rolled = sum(R.rolls.map(r => r.total));
     if (R.rolls.length) {
       if (hp != null) add('Hit Points', { id: 'hp', label: 'Current HP', from: hp, to: max != null ? Math.min(max, hp + rolled) : hp + rolled,
@@ -844,11 +845,25 @@ function apply() {
     for (const r of todo) {
       try { r.apply(); r.done = true; } catch (err) { console.error('Rest: could not apply', r.label, err); r.failed = true; }
     }
+    // Paladins and Rangers may swap one prepared spell again: script.js counts from here (saved; Undo takes it back too)
+    if (R.kind === 'long') S.prepBaseline('Long Rest', 'long1');
   });
   R.applied = { rows };
   changed();
   window.effects?.changed();
   render();
+  if (R.kind === 'long') afterLongRest();
+}
+
+// After a Long Rest: the classes that change prepared spells after one are asked whether to do it now (the roller's
+// Prepared spells section)
+function afterLongRest() {
+  const prep = C.prepared?.lines.length ? C.prepared.by.filter(b => /^long/.test(b.change)) : [];
+  if (!prep.length || !window.roller?.openPrepared) return;
+  const how = b => b.change === 'long1' ? 'you may swap one prepared spell for another' : b.key === 'wizard' ? 'you may change any of them, from your spellbook' : 'you may change any of them';
+  window.ask({ title: 'Change your prepared spells?', text: prep.map(b => `${b.name}: ${how(b)}.`).join(' ') + ' It is done in the roller\'s Spell tab.',
+    buttons: [{ label: 'Not now', value: null }, { label: 'Choose prepared spells', value: 'go', primary: true }] })
+    .then(v => { if (v === 'go') window.roller.openPrepared(); });
 }
 
 // Short Rest: roll Hit Point Dice (as many as you like and have); each one can be taken back before Apply

@@ -28,7 +28,8 @@ const DMG_TYPES = D.rules.damageTypes.map(t => t.toLowerCase());
 
 // vex: { name } after a hit with a Vex weapon: your next attack roll has Advantage (Weapon Mastery)
 // guide: the "What do I need to roll?" switch is on (see "What to roll" below)
-const state = { tab: 'attack', picks: {}, opts: {}, search: '', count: 1, expr: '', vex: null, guide: false };
+// prep: the Spell tab shows its "Prepared spells" section; unprepOpen: the "Not prepared" fold is open
+const state = { tab: 'attack', picks: {}, opts: {}, search: '', count: 1, expr: '', vex: null, guide: false, prep: false, unprepOpen: false };
 const opt = key => state.opts[key] ||= {};
 
 // ---- Dice ---------------------------------------------------------------------------
@@ -104,6 +105,8 @@ function parseExpr(s) {
 const lvlRow = key => { const c = (C.classes || []).find(x => x.key === key); return c && D.classes[key].levels[c.level - 1]; };
 const hasClass = key => (C.classes || []).some(x => x.key === key);
 const knows = name => (C.spells || []).some(x => x.spell.name === name);
+// On a spell line but not marked prepared, while the sheet marks prepared spells (script.js character.prepared)
+const unprepared = name => (C.spells || []).some(x => x.spell.name === name && x.unprepared);
 const hasFeat = name => (C.feats || []).includes(name);
 // Feats kept beyond the rules ("[DM allowed]" on the sheet, see beyond.js): a roll that uses one says so in the log, so
 // the DM can see it. names: the feats this roll used.
@@ -381,8 +384,8 @@ function attackSetup(item, o) {
     hitRows.push(num(plus, 'Hybrid form (Order of the Lycan)', `Blood Hunter ${bh.level}: +1 at 7, +2 at 11, +3 at 18`));
   }
   const riders = [];
-  for (const { spell: s } of C.spells || []) {
-    if (!s.rider) continue;
+  for (const { spell: s, unprepared: off } of C.spells || []) {
+    if (!s.rider || off) continue; // a smite you haven't prepared isn't offered
     const slot = Math.max(s.level, o['slot:' + s.name] || s.level);
     if (toggle('rider:' + s.name, s.name, { spell: s, slot })) {
       riders.push({ spell: s, slot });
@@ -758,9 +761,19 @@ function onMeLine(node, s) {
 // Casting from a spell card. A spell with a level needs a slot: with none left it asks first ("Cast anyway"); the log
 // entry then has a button to mark the slot used. A concentration spell starts concentration (the log entry can undo it).
 // If you are concentrating on another spell it asks first: switch, or cast and keep the old one (maybe you're only trying it out).
+// A spell on your sheet that isn't marked prepared asks first too: Cancel, prepare it, or cast it anyway.
 async function cast(s, slot, run) {
   const fx = window.effects, R = window.resources;
   let none = false;
+  if (s.level > 0 && unprepared(s.name)) {
+    const book = s.ritual && hasClass('wizard');
+    const a = await window.ask({ title: `${s.name} isn't prepared`,
+      text: `It's on your sheet, but not marked as prepared. Cast it anyway?` +
+        (book ? ' (As a Wizard you can cast it as a Ritual straight from your spellbook: 10 minutes longer, no slot.)' : ''),
+      buttons: [{ label: 'Cancel', value: null }, { label: 'Prepare it, then cast', value: 'prep' }, { label: 'Cast anyway', value: 'cast', primary: true }] });
+    if (!a) return;
+    if (a === 'prep') window.sheet.setPrepared(s.name, true);
+  }
   if (s.level > 0 && R && window.sheet?.loaded && R.slotsLeft(slot) <= 0) {
     const total = R.slotTotal(slot);
     const yes = await window.ask({ title: total ? `No level ${slot} slots left` : `No level ${slot} spell slots`,
@@ -1089,12 +1102,66 @@ function spellMeta(s) {
 }
 
 function spellRow(s) {
-  return h('button', { class: 'item', onclick: () => { state.picks.spell = s.name; render(); } },
+  const off = unprepared(s.name);
+  return h('button', { class: 'item' + (off ? ' unprep' : ''), title: off ? 'Not prepared' : null, onclick: () => { state.picks.spell = s.name; render(); } },
     h('span', { class: 'iname' }, s.name, s.conc ? h('em', { class: 'badge', title: 'Concentration' }, 'C') : null, s.ritual ? h('em', { class: 'badge', title: 'Ritual' }, 'R') : null),
     h('span', { class: 'imeta' }, spellMeta(s)));
 }
 
+// ---- Prepared spells: a bar above the spell list, and a section to choose them (script.js character.prepared) -------
+const changeText = b => b.key === 'wizard' ? `change them after a Long Rest, from your spellbook${b.level >= 5 ? ' (one after a Short Rest too: Memorize Spell)' : ''}`
+  : { long: 'change any of them after a Long Rest', long1: 'swap one after a Long Rest', level: `swap one each time you gain a ${D.classes[b.key].name} level` }[b.change] || '';
+const prepCount = P => P.max != null ? `${P.count} of ${P.max}` : String(P.count);
+// More swaps than a "swap one" class may make (script.js prepSwaps): a red note, never a block
+const tooManySwaps = P => (P?.swaps || []).filter(w => w.n > w.allowed);
+// Since when (saved in the PDF: a count from another day says its date)
+const SINCE = { opened: 'since you opened the sheet', 'Long Rest': 'since your last Long Rest', now: 'since you started counting again' };
+const sinceText = w => (w.since === 'level up' ? `since your last ${D.classes[w.key].name} level up` : SINCE[w.since] || '')
+  + (w.earlier ? ` (${new Date(w.at + 'T12:00').toLocaleDateString(undefined, { month: 'short', day: 'numeric' })})` : '');
+const swapNote = (w, many) => h('p', { class: 'fxnote red swapnote' },
+  h('b', {}, `${w.n} ${many ? D.classes[w.key].name + ' ' : ''}spells swapped ${sinceText(w)}. `),
+  `${w.who} may swap only one${w.type === 'long1' ? ' after a Long Rest' : ' each time it gains a level'}. Swap some back, unless your DM allows it. `,
+  h('button', { class: 'linkbtn', title: `Rested or levelled up outside this app, or your DM allows it: count ${D.classes[w.key].name} swaps from here`,
+    onclick: () => window.sheet.transaction('Prepared spell swaps', () => window.sheet.prepBaseline('now', [w.key])) }, 'Count from now'));
+function prepBar() {
+  const P = C.prepared;
+  if (!window.sheet?.loaded || !P?.lines.length) return null;
+  const over = P.marks && P.max != null && P.count > P.max, swaps = tooManySwaps(P);
+  return h('div', { class: 'prepbar' + (over ? ' over' : '') },
+    h('span', { class: 'pb-t' }, h('b', {}, 'Prepared'), P.marks ? h('span', { class: 'pb-n' }, prepCount(P)) : h('small', {}, 'none marked: every spell counts'),
+      swaps.length ? h('small', { class: 'pb-warn' }, `${swaps[0].n} swaps, ${swaps[0].allowed} allowed`) : null),
+    h('button', { class: 'pb-go', onclick: () => { state.prep = true; render(); } }, P.marks ? 'Change' : 'Choose'));
+}
+const WHERE = { check: 'in the Prepared circles next to your spell lines', notes: 'as "Prepared" in the Notes box of each spell\'s row',
+  text: 'as "(prepared)" after the spell\'s name (this sheet has no box for it)' };
+function prepView() {
+  const P = C.prepared, done = () => { state.prep = false; render(); };
+  if (!P?.lines.length) return [h('button', { class: 'back', onclick: done }, '‹ Spells'),
+    h('p', { class: 'hint' }, 'No spells with a level on your sheet\'s spell lines. Write the spells you know (or your spellbook) on them, then choose the prepared ones here.')];
+  const over = P.max != null && P.count > P.max, groups = {};
+  for (const l of P.lines) (groups[l.level] ||= []).push(l);
+  const row = l => {
+    const badges = [l.conc ? h('em', { class: 'badge', title: 'Concentration' }, 'C') : null, l.ritual ? h('em', { class: 'badge', title: 'Ritual' }, 'R') : null];
+    if (l.always) return h('div', { class: 'prep always', title: 'Always prepared: it doesn\'t count against your number' },
+      h('span', { class: 'pmark', 'aria-hidden': 'true' }), h('span', { class: 'iname' }, l.name, badges), h('small', {}, `always · ${l.always}`));
+    return h('button', { class: 'prep' + (l.on ? ' on' : ''), 'aria-pressed': String(l.on), onclick: () => window.sheet.setPrepared(l.line, !l.on) },
+      h('span', { class: 'pmark', 'aria-hidden': 'true' }), h('span', { class: 'iname' }, l.name, badges), l.on ? h('small', {}, 'prepared') : null);
+  };
+  const wheres = [...new Set(P.lines.filter(l => !l.always).map(l => l.where))];
+  return h('div', { class: 'card prepcard' }, h('button', { class: 'back', onclick: done }, '‹ Spells'),
+    h('h3', {}, 'Prepared spells', P.marks ? h('span', { class: 'pc-n' + (over ? ' over' : '') }, prepCount(P)) : null),
+    P.by.length ? P.by.map(b => h('p', { class: 'sub' }, h('b', {}, `${b.name}: ${b.n} prepared spells`), changeText(b) ? ` · ${changeText(b)}` : ''))
+      : h('p', { class: 'sub' }, 'Write your class and level in the Class box to see how many you can prepare.'),
+    over ? h('p', { class: 'fxnote red' }, h('b', {}, `${P.count - P.max} more than you can prepare. `), 'Untick some, unless your DM allows it.') : null,
+    tooManySwaps(P).map(w => swapNote(w, P.swaps.length > 1)),
+    !P.marks ? h('p', { class: 'fxnote conc' }, 'Nothing is marked yet, so every spell on your sheet counts as prepared. Tick the ones you have prepared: the rest then show as not prepared, and casting one asks first.') : null,
+    Object.entries(groups).map(([lvl, list]) => [h('h4', {}, `Level ${lvl}`), h('div', { class: 'preplist' }, list.map(row))]),
+    h('p', { class: 'hint' }, `Cantrips are always ready. The marks go on your sheet ${wheres.map(w => WHERE[w]).join(', or ')}, so it shows them outside this app too; always prepared spells get one as soon as you mark a spell. Every click is one Undo step.`),
+    h('div', { class: 'rollbtns one' }, h('button', { class: 'go', onclick: done }, 'Done')));
+}
+
 function spellView() {
+  if (state.prep) return prepView();
   const s = state.picks.spell && spellNamed(state.picks.spell);
   if (!s) {
     const q = state.search.trim().toLowerCase();
@@ -1105,11 +1172,14 @@ function spellView() {
       const found = D.spells.map(sp => [sp, rank(sp.name)]).filter(x => x[1] >= 0).sort((a, b) => a[1] - b[1]).slice(0, 20).map(x => x[0]);
       return [search, found.length ? h('div', { class: 'items' }, found.map(spellRow)) : h('p', { class: 'hint' }, 'No spell by that name in the rules data.')];
     }
-    const known = knownSpells(), groups = {};
-    for (const sp of known) (groups[sp.level] ||= []).push(sp);
-    return [search, window.resources?.slotStrip(), needSheet(),
+    // spells you haven't prepared go in a fold at the end
+    const known = knownSpells(), off = (C.spells || []).filter(x => x.unprepared).map(x => x.spell), groups = {};
+    for (const sp of known) if (!off.includes(sp)) (groups[sp.level] ||= []).push(sp);
+    return [search, window.resources?.slotStrip(), prepBar(), needSheet(),
       known.length ? Object.entries(groups).map(([lvl, list]) => [h('h4', {}, +lvl ? `Level ${lvl}` : 'Cantrips'), h('div', { class: 'items' }, list.map(spellRow))])
-        : h('p', { class: 'hint' }, 'No spells found on the sheet. Search above to cast any spell.')];
+        : h('p', { class: 'hint' }, 'No spells found on the sheet. Search above to cast any spell.'),
+      off.length ? h('details', { class: 'unprepfold', open: state.unprepOpen, ontoggle: e => { state.unprepOpen = e.target.open; } },
+        h('summary', {}, `Not prepared (${off.length})`), h('div', { class: 'items' }, off.map(spellRow))) : null];
   }
   const o = opt('spell:' + s.name), slot = Math.max(s.level, o.slot || s.level), r = M.spellRoll(s, slot), sc = C.spellcasting;
   const scales = s.level > 0 && (s.up || s.upCount);
@@ -1128,6 +1198,8 @@ function spellView() {
   const cur = window.effects?.concentration();
   const concNote = s.conc && cur && h('p', { class: 'fxnote conc' }, cur.name === s.name ? h('b', {}, `You are concentrating on ${s.name}.`)
     : [h('b', {}, `Concentrating on ${cur.name}: `), `casting ${s.name} would end it (you'll be asked first).`]);
+  const prepNote = s.level > 0 && unprepared(s.name) && h('p', { class: 'fxnote' }, h('b', {}, 'Not prepared. '), 'Casting it asks first. ',
+    h('button', { class: 'linkbtn', onclick: () => window.sheet.setPrepared(s.name, true) }, 'Prepare it'));
   const chips = [];
   if (s.atk && !onMe('Bless')) chips.push(chip('Bless +1d4', o.bless, () => { o.bless = !o.bless; render(); }));
   if (s.name === 'Eldritch Blast') chips.push(chip(`Agonizing Blast (+${sc.mod})`, o.agonizing, () => { o.agonizing = !o.agonizing; render(); }, 'Eldritch Invocation: add your spellcasting modifier to the damage'));
@@ -1155,6 +1227,7 @@ function spellView() {
       RS.slotTotal(slot) ? `Level ${slot} slots: ${RS.slotsLeft(slot)} of ${RS.slotTotal(slot)} left` : `No level ${slot} slots on your sheet`,
       s.level < slot && !scales && !(s.heal && s.up) ? ' (a higher slot does nothing more for this spell)' : '') : null,
     s.atk ? effectsNote({ kind: 'attack', ability: sc.ability, spell: true }) : null,
+    prepNote,
     concNote,
     chips.length ? h('div', { class: 'chips' }, chips) : null,
     s.dmg ? h('div', { class: 'extras' }, field('Extra damage', 'extraDmg', o, 'e.g. 1d6', '8em')) : null,
@@ -1357,7 +1430,7 @@ guideBox.addEventListener('change', () => setGuide(guideBox.checked));
 for (const b of $('rollActions').children) b.addEventListener('click', () => { state.tab = b.dataset.tab; render(); });
 $('clearLog').addEventListener('click', () => $('rollLog').replaceChildren(h('li', { class: 'empty' }, 'Your rolls show up here. Roll as often as you like.')));
 for (const ev of ['character-change', 'effects-change', 'resources-change', 'sheet-state-change']) document.addEventListener(ev, render);
-document.addEventListener('sheet-loaded', () => { state.vex = null; });
+document.addEventListener('sheet-loaded', () => { state.vex = null; state.prep = false; });
 // For other scripts, e.g. the Becoming Marble page's "Roll CON save" (bonus: added to the save, Indomitable), and the
 // Rest tab's feature buttons (rest.js): log(entry) adds a log entry and returns its element; rollDamage(parts) rolls dice
 // (with "What do I need to roll?" on it rolls nothing: total null); totalBox(label, done) asks for the total you rolled.
@@ -1372,7 +1445,9 @@ window.roller = {
   rollDamage,
   totalBox,
   get guide() { return state.guide; },
-  setGuide
+  setGuide,
+  // The Spell tab's Prepared spells section (rest.js after a Long Rest)
+  openPrepared() { setOpen(true); Object.assign(state, { tab: 'spell', search: '', prep: true }); state.picks.spell = null; render(); }
 };
 render();
 })();
